@@ -172,7 +172,15 @@ def render_plan(options, clips, folder):
             # Give inputs with the same filename independent staging paths.
             path = folder / clip.id / (file_name + ".mp4")
             path.parent.mkdir()
-            args = [*input_args(clip.path), "-map", "0:V", "-map", "0:a?", "-c", "copy"]
+            video_tracks = [track for track in clip.streams if track.get("codec_type") == "video"
+                            and not track.get("disposition", {}).get("attached_pic")]
+            args = input_args(clip.path)
+            for track in video_tracks:
+                args.extend(["-map", f"0:{track['index']}"])
+            args.extend(["-map", "0:a?", "-c", "copy"])
+            for index, track in enumerate(video_tracks):
+                if track.get("codec_name") == "hevc":
+                    args.extend([f"-tag:v:{index}", "hvc1"])
             for index, audio in enumerate(clip.audio):
                 title = audio.get("tags", {}).get("title")
                 if title:
