@@ -40,6 +40,11 @@ class Clip:
     streams: list
     video: dict
     audio: list
+    format_names: tuple[str, ...]
+
+    @property
+    def is_mkv(self):
+        return Path(self.name).suffix.lower() == ".mkv" and "matroska" in self.format_names
 
     def describe(self):
         width, height = self.video["width"], self.video["height"]
@@ -50,6 +55,7 @@ class Clip:
         return {
             "id": self.id, "name": self.name, "duration": self.duration,
             "width": width, "height": height, "codec": self.video.get("codec_name", ""),
+            "is_mkv": self.is_mkv,
             "audio": [
                 {"index": index, "codec": track.get("codec_name", ""),
                  "title": track.get("tags", {}).get("title", ""),
@@ -76,11 +82,13 @@ def probe(clip_id, path, name, workspace):
                   and stream.get("width") and stream.get("height")), None)
     if video is None:
         raise StudioError("파일에 편집할 동영상 트랙이 없습니다.")
-    duration = seconds(info.get("format", {}).get("duration") or video.get("duration"))
+    format_info = info.get("format", {})
+    duration = seconds(format_info.get("duration") or video.get("duration"))
     if duration <= 0:
         raise StudioError("영상의 재생 시간을 확인할 수 없습니다.")
     audio = [track for track in streams if track.get("codec_type") == "audio"]
-    return Clip(clip_id, path, name, workspace, duration, streams, video, audio)
+    format_names = tuple(format_info.get("format_name", "").split(","))
+    return Clip(clip_id, path, name, workspace, duration, streams, video, audio, format_names)
 
 
 def frame(clip, position, width):
@@ -151,8 +159,27 @@ def render_plan(options, clips, folder):
     """Return commands, staged output paths, and their expected durations."""
     mode = options.get("mode")
     extension = options.get("format")
-    if extension not in ("mp4", "mkv") or (mode == "shorts" and extension != "mp4"):
+    if extension not in ("mp4", "mkv") or (mode in ("shorts", "remux") and extension != "mp4"):
         raise StudioError("지원하는 출력 형식을 선택해 주세요.")
+
+    if mode == "remux":
+        if not clips or any(not clip.is_mkv for clip in clips):
+            raise StudioError("리먹스할 MKV 영상을 선택해 주세요.")
+        name = export_name(options.get("name")) if len(clips) == 1 else None
+        plan = []
+        for clip in clips:
+            file_name = name or export_name(re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", clip.name))
+            # Give inputs with the same filename independent staging paths.
+            path = folder / clip.id / (file_name + ".mp4")
+            path.parent.mkdir()
+            args = [*input_args(clip.path), "-map", "0:V", "-map", "0:a?", "-c", "copy"]
+            for index, audio in enumerate(clip.audio):
+                title = audio.get("tags", {}).get("title")
+                if title:
+                    args.extend([f"-metadata:s:a:{index}", f"handler_name={title}"])
+            plan.append((args + [str(path)], path, clip.duration))
+        return plan
+
     name = export_name(options.get("name"))
     container = ["-movflags", "+faststart"] if extension == "mp4" else []
 

@@ -44,6 +44,7 @@
       <button type="button" data-mode="cut" aria-pressed="true"><svg><use href="#i-cut"/></svg>자르기</button>
       <button type="button" data-mode="concat" aria-pressed="false"><svg><use href="#i-join"/></svg>이어 붙이기</button>
       <button type="button" data-mode="shorts" aria-pressed="false"><svg><use href="#i-phone"/></svg>쇼츠</button>
+      <button type="button" data-mode="remux" aria-pressed="false"><svg><use href="#i-export"/></svg>리먹스</button>
     </nav>
     <button id="export-button" class="button primary" type="submit" form="export-form" disabled>
       <svg><use href="#i-export"/></svg>내보내기
@@ -147,6 +148,9 @@
           <div id="shorts-controls" hidden>
             <div class="info-card"><svg><use href="#i-phone"/></svg><div><strong>세로 영상 · 9:16</strong><p>가운데를 4:3 영역으로 잘라 1080 × 1920 프레임에 배치합니다.</p></div></div>
           </div>
+          <div id="remux-controls" hidden>
+            <div class="info-card"><svg><use href="#i-export"/></svg><div><strong>MKV → MP4</strong><p>미디어 목록에서 MKV를 체크하세요. 영상과 모든 오디오 트랙을 재인코딩 없이 옮깁니다.</p></div></div>
+          </div>
           <div id="range-controls" class="control-group">
             <div class="time-fields">
               <label class="field-label" for="start-time"><span id="start-label">시작 시간</span>
@@ -163,13 +167,16 @@
             <select id="audio" disabled><option value="none">영상 선택 후 설정</option></select>
           </div>
           <div class="output-fields">
-            <label class="field-label" for="filename">출력 파일 이름</label>
-            <div class="output-input">
-              <input id="filename" placeholder="파일 이름" type="text" autocomplete="off" required>
-              <select id="file-format" aria-label="출력 형식">
-                <option value="mp4">MP4</option><option value="mkv">MKV</option>
-              </select>
+            <div id="output-name-controls">
+              <label class="field-label" for="filename">출력 파일 이름</label>
+              <div class="output-input">
+                <input id="filename" placeholder="파일 이름" type="text" autocomplete="off" required>
+                <select id="file-format" aria-label="출력 형식">
+                  <option value="mp4">MP4</option><option value="mkv">MKV</option>
+                </select>
+              </div>
             </div>
+            <p id="remux-batch-names" class="field-hint" hidden>원본 파일명으로 MP4를 각각 저장합니다.</p>
             <label class="field-label output-directory-label" for="output-directory">저장 폴더</label>
             <div class="output-input">
               <input id="output-directory" placeholder="저장 폴더 전체 경로" type="text" autocomplete="off" spellcheck="false" required>

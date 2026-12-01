@@ -286,7 +286,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self.post(url.path)
             else:
                 self.get(url)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (ConnectionError, TimeoutError):
             return
         except StudioError as error:
             self.send_json({"error": str(error)}, 400)

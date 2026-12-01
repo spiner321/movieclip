@@ -13,12 +13,13 @@ const webview = window.chrome?.webview;
 const nativeDrop = typeof webview?.postMessageWithAdditionalObjects === "function";
 
 const state = {
-  ready: false, importing: false, clips: [], selected: null, excluded: new Set(),
+  ready: false, importing: false, clips: [], selected: null,
+  excluded: {concat: new Set(), remux: new Set()}, outputFormat: "mp4",
   mode: "cut", ranges: new Map(), audio: new Map(), explicitName: false,
   position: 0, frameMode: false, loaded: false, job: null, sending: false,
   removing: new Set(), defaultOutput: "", savingDefault: false, nativeFilePicker: false,
 };
-const modeNames = {cut: "자르기", concat: "이어 붙이기", shorts: "쇼츠"};
+const modeNames = {cut: "자르기", concat: "이어 붙이기", shorts: "쇼츠", remux: "리먹스"};
 const cutHints = {
   fast: "재인코딩 없이 저장합니다. 지정한 시작점 앞의 키프레임부터 포함될 수 있어요.",
   precise: "지정한 시간에 맞춰 자르고 H.264로 다시 인코딩합니다.",
@@ -48,8 +49,13 @@ function clip() {
   return state.clips.find((item) => item.id === state.selected);
 }
 
-function selectedForConcat() {
-  return state.clips.filter((item) => !state.excluded.has(item.id));
+function selectedBatch(mode) {
+  return state.clips.filter((item) => !state.excluded[mode].has(item.id) &&
+    (mode !== "remux" || item.is_mkv));
+}
+
+function usesRange() {
+  return state.mode === "cut" || state.mode === "shorts";
 }
 
 function formatTime(value, decimals = true) {
@@ -130,16 +136,19 @@ function renderLibrary() {
     button.append(thumb, details);
     button.addEventListener("click", () => selectClip(item.id));
     row.append(button);
-    if (state.mode === "concat") {
+    if (state.mode === "concat" || (state.mode === "remux" && item.is_mkv)) {
+      const mode = state.mode;
+      const excluded = state.excluded[mode];
       const checkbox = element("input", "clip-checkbox");
       checkbox.type = "checkbox";
       checkbox.dataset.clipId = item.id;
       checkbox.dataset.clipAction = "include";
-      checkbox.checked = !state.excluded.has(item.id);
-      checkbox.setAttribute("aria-label", item.name + " 이어 붙이기에 포함");
+      checkbox.checked = !excluded.has(item.id);
+      checkbox.setAttribute("aria-label", item.name + " · " + modeNames[mode] + "에 포함");
       checkbox.addEventListener("change", () => {
-        if (checkbox.checked) state.excluded.delete(item.id);
-        else state.excluded.add(item.id);
+        if (checkbox.checked) excluded.delete(item.id);
+        else excluded.add(item.id);
+        if (mode === "remux") suggestName();
         renderEstimate();
       });
       row.append(checkbox);
@@ -275,10 +284,10 @@ async function togglePlayback() {
 
 function suggestName() {
   if (state.explicitName) return;
-  const item = clip();
+  const item = state.mode === "remux" ? selectedBatch("remux")[0] : clip();
   const stem = item?.name.replace(/\.[^.]+$/, "").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_") || "영상";
   $("filename").value = state.mode === "concat" ? "이어 붙인 영상" :
-    item ? stem + {shorts: "_short", split: "", fast: "_clip", precise: "_clip"}[editingMode()] : "";
+    item ? stem + {shorts: "_short", split: "", fast: "_clip", precise: "_clip", remux: ""}[editingMode()] : "";
 }
 
 function audioOptions() {
@@ -311,9 +320,10 @@ function renderSettings() {
   $("cut-controls").hidden = state.mode !== "cut";
   $("concat-controls").hidden = state.mode !== "concat";
   $("shorts-controls").hidden = state.mode !== "shorts";
-  $("range-controls").hidden = state.mode === "concat";
-  $("point-actions").hidden = state.mode === "concat";
-  $("audio-controls").hidden = state.mode === "concat" || split;
+  $("remux-controls").hidden = state.mode !== "remux";
+  $("range-controls").hidden = !usesRange();
+  $("point-actions").hidden = !usesRange();
+  $("audio-controls").hidden = !usesRange() || split;
   $("cut-hint").textContent = cutHints[$("cut-mode").value];
   $("shorts-guides").hidden = state.mode !== "shorts" || !item || item.width / item.height <= 4 / 3;
   $("start-label").textContent = split ? "분할 시간" : "시작 시간";
@@ -327,8 +337,9 @@ function renderSettings() {
   const range = state.ranges.get(state.selected);
   $("start-time").value = (split ? range?.split : range?.start) || formatTime(0);
   $("end-time").value = range?.end || formatTime(0);
-  $("file-format").disabled = state.mode === "shorts";
-  if (state.mode === "shorts") $("file-format").value = "mp4";
+  const mp4Only = state.mode === "shorts" || state.mode === "remux";
+  $("file-format").disabled = mp4Only;
+  $("file-format").value = mp4Only ? "mp4" : state.outputFormat;
   audioOptions();
   suggestName();
   renderEstimate();
@@ -353,8 +364,10 @@ function getRange() {
 function renderEstimate() {
   const item = clip();
   const concat = state.mode === "concat";
+  const remux = state.mode === "remux";
+  const batch = concat || remux;
   const split = editingMode() === "split";
-  const range = item && !concat ? getRange() : null;
+  const range = item && usesRange() ? getRange() : null;
   const hasSelection = Boolean(range && !range.message);
   track.classList.toggle("has-selection", hasSelection);
   if (hasSelection) {
@@ -363,19 +376,23 @@ function renderEstimate() {
   }
   $("range-error").hidden = !range?.message;
   $("range-error").textContent = range?.message || "";
-  const items = concat ? selectedForConcat() : [];
+  const items = batch ? selectedBatch(state.mode) : [];
   const count = items.length;
-  const estimate = concat && count ? items.reduce((total, current) => total + current.duration, 0)
+  const estimate = batch && count ? items.reduce((total, current) => total + current.duration, 0)
     : hasSelection ? Math.min(range.end, item.duration) - range.start : null;
-  $("estimate-label").textContent = split ? "앞부분 / 뒷부분" : concat && count ? "예상 길이 · " + count + "개" : "예상 길이";
+  $("estimate-label").textContent = split ? "앞부분 / 뒷부분" : batch && count ? "예상 길이 · " + count + "개" : "예상 길이";
   $("estimate").textContent = estimate === null ? "—" : split
     ? formatTime(range.start, false) + " / " + formatTime(estimate, false) : formatTime(estimate);
   const output = $("output-directory").value.trim();
   const changed = output !== state.defaultOutput;
   $("save-default-output").disabled = !state.defaultOutput || state.savingDefault || !output || !changed;
   $("use-default-output").disabled = !state.defaultOutput || state.savingDefault || !changed;
+  const useSourceNames = remux && count > 1;
+  $("output-name-controls").hidden = useSourceNames;
+  $("remux-batch-names").hidden = !useSourceNames;
+  const readyToExport = batch ? count >= (concat ? 2 : 1) : hasSelection;
   $("export-button").disabled = !state.ready || state.importing || running() ||
-    !(concat ? count >= 2 : hasSelection) || !$("filename").value.trim() || !output;
+    !readyToExport || (!useSourceNames && !$("filename").value.trim()) || !output;
 }
 
 function keepRange(event) {
@@ -398,6 +415,7 @@ function addClip(item) {
   if (!state.selected) selectClip(item.id);
   else {
     renderLibrary();
+    if (state.mode === "remux") suggestName();
     renderEstimate();
   }
 }
@@ -500,12 +518,13 @@ async function removeClip(id) {
     if (index < 0) return;
     const restoreFocus = document.activeElement.dataset.clipId === id;
     state.clips.splice(index, 1);
-    state.excluded.delete(id);
+    for (const excluded of Object.values(state.excluded)) excluded.delete(id);
     state.ranges.delete(id);
     for (const mode of Object.keys(modeNames)) state.audio.delete(id + mode);
     if (state.selected === id) selectClip(state.clips[Math.min(index, state.clips.length - 1)]?.id || null);
     else {
       renderLibrary();
+      if (state.mode === "remux") suggestName();
       renderEstimate();
     }
     if (restoreFocus) {
@@ -577,10 +596,10 @@ async function exportVideo(event) {
   const audio = $("audio").value;
   const options = {
     mode, format: $("file-format").value, name: $("filename").value, output_dir: $("output-directory").value,
-    clips: mode === "concat" ? selectedForConcat().map((item) => item.id) : [state.selected],
+    clips: usesRange() ? [state.selected] : selectedBatch(mode).map((item) => item.id),
     audio: /^\d+$/.test(audio) ? Number(audio) : audio,
   };
-  if (mode !== "concat") {
+  if (usesRange()) {
     const {start, end} = getRange();
     Object.assign(options, {start, end});
   }
@@ -606,6 +625,7 @@ for (const button of modes) {
   });
 }
 $("cut-mode").addEventListener("change", renderSettings);
+$("file-format").addEventListener("change", (event) => state.outputFormat = event.target.value);
 $("audio").addEventListener("change", (event) => state.audio.set(state.selected + state.mode, event.target.value));
 $("filename").addEventListener("input", (event) => {
   state.explicitName = Boolean(event.target.value.trim());
