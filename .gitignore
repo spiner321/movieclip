@@ -9,4 +9,6 @@
 *.mpg
 __pycache__/
 /exports/
-/MovieClip-Windows/
+/programs/*
+!/programs/*.zip
+*.codex
