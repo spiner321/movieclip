@@ -254,12 +254,55 @@ select {
 .info-card > svg { color: var(--accent); width: 18px; height: 18px; margin-top: 1px; }
 .info-card strong { display: block; font-weight: 650; font-size: 12px; }
 .info-card p { color: #baadc9; font-size: 11px; line-height: 1.6; margin-top: 4px; }
+.name-list { display: grid; gap: 9px; }
+.name-row { display: grid; gap: 5px; min-width: 0; }
+.name-source { color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.name-field { display: flex; align-items: center; gap: 6px; }
+.name-field input[aria-invalid="true"] { border-color: #8a4b5a; }
+.name-ext { flex: none; color: var(--dim); font: 11px var(--mono); }
+.name-error { margin-top: 0; }
+.size-fields { display: flex; align-items: flex-end; gap: 7px; margin-top: 11px; }
+.size-fields .field-label { flex: 1; margin: 0; min-width: 0; }
+.size-times { color: var(--dim); padding-bottom: 10px; }
+.scale-summary {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 11px; padding: 10px 11px;
+  border: 1px solid #3d3550; border-radius: 8px; background: #1d1a29; color: var(--muted); font-size: 11.5px; line-height: 1.5;
+}
+.scale-summary.error { border-color: #764653; color: var(--danger); }
+.scale-size { font: 12px var(--mono); }
+.scale-summary strong.scale-size { color: #e4d8ff; }
+.scale-arrow { color: var(--dim); }
+.scale-badge { margin-left: auto; border-radius: 5px; padding: 1px 7px; font-size: 10.5px; font-weight: 650; background: #2c2a38; color: #c9c5d8; }
+.scale-badge.up { background: #23362f; color: #94e3bf; }
+.scale-badge.down { background: #3a2f22; color: #f1c58f; }
+.scale-option { margin-top: 15px; }
 
 .statusbar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   min-height: 31px; padding: 0 16px; color: var(--muted); background: #14141a; border-top: 1px solid #25252e; font-size: 11px;
 }
 .statusbar #show-job { min-height: 24px; margin: 2px 0; }
+.statusbar #show-job.done { background: #1f3129; color: #9fe6c4; }
+.statusbar #show-job.done:hover { background: #284035; }
+.statusbar #show-job svg { width: 13px; height: 13px; stroke-width: 2.2; }
+.done-banner {
+  position: fixed; z-index: 6; top: 78px; right: 15px; width: min(380px, calc(100% - 30px));
+  display: flex; align-items: flex-start; gap: 11px; padding: 13px 10px 13px 13px;
+  background: #18261f; border: 1px solid #3c6b54; border-radius: 11px; box-shadow: 0 10px 34px #0009;
+}
+.done-banner.enter { animation: done-in .28s ease-out; }
+@keyframes done-in { from { opacity: 0; transform: translateY(-8px); } }
+.done-icon { display: grid; place-items: center; width: 30px; height: 30px; flex: none; border-radius: 50%; background: #2b5b45; color: #b9f5d9; }
+.done-icon svg { stroke-width: 2.4; }
+.done-text { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.done-text strong { font-size: 13.5px; color: #d6f7e6; }
+.done-text p { color: #b7cfc2; font-size: 11.5px; line-height: 1.45; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.done-text .done-folder { color: #8eab9c; font: 10.5px var(--mono); }
+.done-actions { display: flex; align-items: center; gap: 2px; }
+.done-actions .subtle { background: #233a2f; color: #bdeed5; }
+.done-actions .subtle:hover { background: #2d4a3c; }
+.done-actions .icon-button { width: 28px; height: 28px; color: #9dbcad; }
+.done-actions .icon-button:hover { background: #233a2f; color: #e2fbef; }
 .status { display: flex; align-items: center; gap: 6px; }
 .lamp { width: 6px; height: 6px; border-radius: 50%; background: var(--dim); }
 .lamp.ready { background: #73d5ab; box-shadow: 0 0 7px #63ca9b4a; }
@@ -302,10 +345,11 @@ progress::-webkit-progress-value { border-radius: 6px; background: var(--accent)
   .settings-body .control-group, .settings-body .output-fields { margin: 0; }
   .settings-body .output-fields { border: 0; padding: 0; }
 }
-@media (max-width: 800px) {
+@media (max-width: 940px) {
   .topbar { min-height: 103px; height: auto; grid-template-columns: 1fr auto; gap: 8px; padding: 8px 11px; }
   .modes { grid-row: 2; grid-column: 1 / -1; }
   .modes button { flex: 1; min-width: 0; padding: 0 5px; }
+  .done-banner { top: 112px; }
 }
 @media (max-width: 460px) {
   .modes button svg { display: none; }
@@ -321,5 +365,5 @@ progress::-webkit-progress-value { border-radius: 6px; background: var(--accent)
   .counter .muted { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition: none !important; }
+  *, *::before, *::after { transition: none !important; animation: none !important; }
 }

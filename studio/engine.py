@@ -10,6 +10,14 @@ from pathlib import Path
 
 
 PROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+SCALE_FILTERS = ("lanczos", "bicubic", "bilinear")
+SCALE_ENCODERS = {
+    "h264": ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"],
+    "hevc_nvenc": ["-c:v", "hevc_nvenc", "-preset", "p6", "-rc", "constqp", "-qp", "18"],
+    "av1_nvenc": ["-c:v", "av1_nvenc", "-preset", "p6", "-rc", "constqp", "-qp", "15"],
+}
+# Audio codecs that can be stream-copied into MP4 without re-encoding.
+MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "opus", "flac", "alac"}
 
 
 class StudioError(Exception):
@@ -165,10 +173,16 @@ def render_plan(options, clips, folder):
     if mode == "remux":
         if not clips or any(not clip.is_mkv for clip in clips):
             raise StudioError("리먹스할 MKV 영상을 선택해 주세요.")
-        name = export_name(options.get("name")) if len(clips) == 1 else None
+        names = options.get("names")
+        if not isinstance(names, list) or len(names) != len(clips):
+            names = [options.get("name")] if len(clips) == 1 else [None] * len(clips)
         plan = []
-        for clip in clips:
-            file_name = name or export_name(re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", clip.name))
+        for clip, requested in zip(clips, names):
+            try:
+                file_name = export_name(requested if requested is not None else
+                                        re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", clip.name))
+            except StudioError as error:
+                raise StudioError(f"{clip.name} · {error}") from error
             # Give inputs with the same filename independent staging paths.
             path = folder / clip.id / (file_name + ".mp4")
             path.parent.mkdir()
@@ -215,7 +229,7 @@ def render_plan(options, clips, folder):
         return [output(["-f", "concat", "-safe", "0", *input_args(playlist),
                         "-map", "0", "-c", "copy"], sum(clip.duration for clip in clips))]
 
-    if len(clips) != 1 or mode not in ("fast", "precise", "split", "shorts"):
+    if len(clips) != 1 or mode not in ("fast", "precise", "split", "shorts", "scale"):
         raise StudioError("편집할 영상을 선택해 주세요.")
     clip = clips[0]
     start = seconds(options.get("start"))
@@ -237,6 +251,8 @@ def render_plan(options, clips, folder):
     if mode == "fast":
         # Keep the leading keyframe visible instead of hiding the pre-roll in an MP4 edit list.
         return [output(base + ["-c", "copy", "-avoid_negative_ts", "make_non_negative"], duration)]
+    if mode == "scale":
+        return [output(base + scale_args(options, clip, extension), duration)]
 
     filters = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
     audio = ["-c:a", "aac", "-b:a", "192k"]
@@ -247,6 +263,28 @@ def render_plan(options, clips, folder):
         audio = ["-c:a", "aac", "-b:a", "128k", "-ac", "2"]
     return [output(base + ["-vf", filters, "-c:v", "libx264", "-preset", "fast",
                            "-crf", "23", "-pix_fmt", "yuv420p", *audio], duration)]
+
+
+def scale_args(options, clip, extension):
+    width, height = options.get("width"), options.get("height")
+    if any(type(value) is not int or not 16 <= value <= 8192 or value % 2 for value in (width, height)):
+        raise StudioError("출력 해상도를 확인해 주세요. 가로와 세로는 16~8192 사이의 짝수여야 합니다.")
+    algorithm = options.get("scale_filter")
+    if algorithm not in SCALE_FILTERS:
+        raise StudioError("보간 방식을 선택해 주세요.")
+    encoder = options.get("encoder")
+    if encoder not in SCALE_ENCODERS:
+        raise StudioError("영상 인코더를 선택해 주세요.")
+    video = list(SCALE_ENCODERS[encoder])
+    if encoder == "hevc_nvenc" and extension == "mp4":
+        video.extend(["-tag:v", "hvc1"])
+    choice = options.get("audio")
+    tracks = [] if choice == "none" else clip.audio if choice == "all" else [clip.audio[choice]]
+    # Keep the original audio unless the MP4 muxer cannot carry it.
+    audio = ["-c:a", "copy"]
+    if extension == "mp4" and any(track.get("codec_name") not in MP4_AUDIO for track in tracks):
+        audio = ["-c:a", "aac", "-b:a", "192k"]
+    return ["-vf", f"scale={width}:{height}:flags={algorithm},setsar=1", *video, *audio]
 
 
 def render(args, duration, update, manage_process):

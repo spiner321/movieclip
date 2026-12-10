@@ -18,8 +18,16 @@ const state = {
   mode: "cut", ranges: new Map(), audio: new Map(), explicitName: false,
   position: 0, frameMode: false, loaded: false, job: null, sending: false,
   removing: new Set(), defaultOutput: "", savingDefault: false, nativeFilePicker: false,
+  remuxNames: new Map(), watchJob: null,
 };
-const modeNames = {cut: "자르기", concat: "이어 붙이기", shorts: "쇼츠", remux: "리먹스"};
+const modeNames = {cut: "자르기", concat: "이어 붙이기", shorts: "쇼츠", remux: "리먹스", scale: "크기 조절"};
+const jobNames = {fast: "자르기", precise: "자르기", split: "분할", concat: "이어 붙이기",
+  shorts: "쇼츠", remux: "리먹스", scale: "크기 조절"};
+const scaleHints = {
+  h264: "CPU로 H.264(CRF 18)로 인코딩합니다. 어디서나 재생되지만 큰 해상도는 시간이 걸려요.",
+  hevc_nvenc: "NVIDIA 그래픽카드의 NVENC로 HEVC(QP 18) 인코딩합니다. NVIDIA GPU가 필요해요.",
+  av1_nvenc: "NVIDIA NVENC로 AV1(QP 15) 인코딩합니다. RTX 40 시리즈 이상 GPU가 필요해요.",
+};
 const cutHints = {
   fast: "재인코딩 없이 저장합니다. 지정한 시작점 앞의 키프레임부터 포함될 수 있어요.",
   precise: "지정한 시간에 맞춰 자르고 H.264로 다시 인코딩합니다.",
@@ -28,6 +36,7 @@ const cutHints = {
 const timeFormat = new Intl.NumberFormat("en", {minimumIntegerDigits: 2, useGrouping: false});
 let frameTimer;
 let pollTimer;
+let doneTimer;
 
 function icon(name) {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -55,7 +64,125 @@ function selectedBatch(mode) {
 }
 
 function usesRange() {
-  return state.mode === "cut" || state.mode === "shorts";
+  return state.mode === "cut" || state.mode === "shorts" || state.mode === "scale";
+}
+
+function stemOf(name) {
+  return name.replace(/\.[^.]+$/, "").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_");
+}
+
+function nameProblem(value) {
+  const name = value.trim().replace(/\.(mp4|mkv)$/i, "").replace(/[ .]+$/, "");
+  if (!name) return "파일 이름을 입력해 주세요.";
+  if (/[<>:"/\\|?*\u0000-\u001f]/.test(name)) return "\\ / : * ? \" < > | 문자는 쓸 수 없어요.";
+  if (new TextEncoder().encode(name).length > 200) return "이름을 더 짧게 써 주세요.";
+  return "";
+}
+
+function remuxName(item) {
+  if (!state.remuxNames.has(item.id)) state.remuxNames.set(item.id, stemOf(item.name));
+  return state.remuxNames.get(item.id);
+}
+
+function scaleTarget(item) {
+  if (!item) return null;
+  const even = (value) => Math.max(2, Math.round(value / 2) * 2);
+  const choice = $("scale-target").value;
+  const aspect = item.width / item.height;
+  let width;
+  let height;
+  if (choice.startsWith("x")) {
+    const factor = Number(choice.slice(1));
+    width = even(item.width * factor);
+    height = even(item.height * factor);
+  } else if (choice.startsWith("p")) {
+    // Resolution names such as 1440p refer to the short side, so portrait videos stay portrait.
+    const short = Number(choice.slice(1));
+    width = aspect >= 1 ? even(short * aspect) : short;
+    height = aspect >= 1 ? short : even(short / aspect);
+  } else {
+    const read = (id) => {
+      const text = $(id).value.trim();
+      return !text ? null : /^\d+$/.test(text) ? Number(text) : NaN;
+    };
+    const customWidth = read("scale-width");
+    const customHeight = read("scale-height");
+    if (Number.isNaN(customWidth) || Number.isNaN(customHeight)) return {message: "가로와 세로는 숫자로 입력해 주세요."};
+    if (customWidth === null && customHeight === null) {
+      return {message: "가로나 세로 크기를 입력해 주세요. 하나만 쓰면 원본 비율에 맞춰 계산해요."};
+    }
+    width = even(customWidth ?? customHeight * aspect);
+    height = even(customHeight ?? customWidth / aspect);
+  }
+  if (width < 16 || height < 16 || width > 8192 || height > 8192) {
+    return {width, height, message: "가로와 세로는 16~8192 픽셀 사이여야 해요."};
+  }
+  return {width, height, message: ""};
+}
+
+function renderScale() {
+  const item = clip();
+  const target = scaleTarget(item);
+  const summary = $("scale-summary");
+  $("scale-custom").hidden = $("scale-target").value !== "custom";
+  $("scale-hint").textContent = scaleHints[$("scale-encoder").value] +
+    " 오디오는 원본을 그대로 복사하고, 타임라인 범위만큼만 변환합니다.";
+  summary.classList.toggle("error", Boolean(target?.message));
+  if (!item) {
+    summary.replaceChildren("영상을 선택하면 출력 크기를 보여 드려요.");
+  } else if (target.message) {
+    summary.replaceChildren(target.message);
+  } else {
+    const ratio = target.width * target.height / (item.width * item.height);
+    const kind = ratio > 1.0001 ? "up" : ratio < 0.9999 ? "down" : "same";
+    summary.replaceChildren(
+      element("span", "scale-size", item.width + " × " + item.height),
+      element("span", "scale-arrow", "→"),
+      element("strong", "scale-size", target.width + " × " + target.height),
+      element("span", "scale-badge " + kind, {up: "업스케일", down: "다운스케일", same: "원본 크기"}[kind]));
+  }
+}
+
+function renderRemuxNames() {
+  const list = $("remux-name-list");
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const selection = focused ? [focused.selectionStart, focused.selectionEnd] : null;
+  list.replaceChildren();
+  if (state.mode !== "remux") return;
+  for (const item of selectedBatch("remux")) {
+    const id = "remux-name-" + item.id;
+    const row = element("div", "name-row");
+    const source = element("label", "name-source", item.name);
+    source.htmlFor = id;
+    source.title = item.name;
+    const input = element("input");
+    Object.assign(input, {id, type: "text", autocomplete: "off", spellcheck: false, value: remuxName(item)});
+    input.dataset.clipId = item.id;
+    input.placeholder = "파일 이름";
+    const error = element("p", "field-hint inline-error name-error");
+    error.id = id + "-error";
+    input.setAttribute("aria-describedby", error.id);
+    const check = () => {
+      const problem = nameProblem(input.value);
+      error.textContent = problem;
+      error.hidden = !problem;
+      input.setAttribute("aria-invalid", String(Boolean(problem)));
+    };
+    input.addEventListener("input", () => {
+      state.remuxNames.set(item.id, input.value);
+      check();
+      renderEstimate();
+    });
+    check();
+    const field = element("div", "name-field");
+    field.append(input, element("span", "name-ext", ".mp4"));
+    row.append(source, field, error);
+    list.append(row);
+    if (focused?.dataset.clipId === item.id) {
+      input.focus({preventScroll: true});
+      input.setSelectionRange(...selection);
+    }
+  }
 }
 
 function formatTime(value, decimals = true) {
@@ -148,7 +275,7 @@ function renderLibrary() {
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) excluded.delete(item.id);
         else excluded.add(item.id);
-        if (mode === "remux") suggestName();
+        if (mode === "remux") renderRemuxNames();
         renderEstimate();
       });
       row.append(checkbox);
@@ -285,9 +412,11 @@ async function togglePlayback() {
 function suggestName() {
   if (state.explicitName) return;
   const item = state.mode === "remux" ? selectedBatch("remux")[0] : clip();
-  const stem = item?.name.replace(/\.[^.]+$/, "").replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_") || "영상";
-  $("filename").value = state.mode === "concat" ? "이어 붙인 영상" :
-    item ? stem + {shorts: "_short", split: "", fast: "_clip", precise: "_clip", remux: ""}[editingMode()] : "";
+  const stem = item ? stemOf(item.name) : "영상";
+  const target = state.mode === "scale" ? scaleTarget(item) : null;
+  const scaled = target && !target.message ? "_" + Math.min(target.width, target.height) + "p" : "_scaled";
+  $("filename").value = state.mode === "concat" ? "이어 붙인 영상" : item ? stem +
+    {shorts: "_short", split: "", fast: "_clip", precise: "_clip", remux: "", scale: scaled}[editingMode()] : "";
 }
 
 function audioOptions() {
@@ -309,7 +438,8 @@ function audioOptions() {
   audio.add(new Option("오디오 없음", "none"));
   audio.disabled = !item.audio.length;
   const index = isShorts ? 1 : 2;
-  const defaultTrack = item.audio.length ? String(item.audio.length > index ? index : 0) : "none";
+  const defaultTrack = !item.audio.length ? "none" : state.mode === "scale"
+    ? (item.audio.length > 1 ? "all" : "0") : String(item.audio.length > index ? index : 0);
   audio.value = state.audio.get(item.id + state.mode) || defaultTrack;
 }
 
@@ -321,6 +451,7 @@ function renderSettings() {
   $("concat-controls").hidden = state.mode !== "concat";
   $("shorts-controls").hidden = state.mode !== "shorts";
   $("remux-controls").hidden = state.mode !== "remux";
+  $("scale-controls").hidden = state.mode !== "scale";
   $("range-controls").hidden = !usesRange();
   $("point-actions").hidden = !usesRange();
   $("audio-controls").hidden = !usesRange() || split;
@@ -342,6 +473,7 @@ function renderSettings() {
   $("file-format").value = mp4Only ? "mp4" : state.outputFormat;
   audioOptions();
   suggestName();
+  renderRemuxNames();
   renderEstimate();
 }
 
@@ -387,12 +519,16 @@ function renderEstimate() {
   const changed = output !== state.defaultOutput;
   $("save-default-output").disabled = !state.defaultOutput || state.savingDefault || !output || !changed;
   $("use-default-output").disabled = !state.defaultOutput || state.savingDefault || !changed;
-  const useSourceNames = remux && count > 1;
-  $("output-name-controls").hidden = useSourceNames;
-  $("remux-batch-names").hidden = !useSourceNames;
-  const readyToExport = batch ? count >= (concat ? 2 : 1) : hasSelection;
+  $("output-name-controls").hidden = remux;
+  $("remux-names").hidden = !remux || !count;
+  const namesReady = remux ? items.every((current) => !nameProblem(remuxName(current)))
+    : Boolean($("filename").value.trim());
+  const scale = state.mode === "scale";
+  if (scale) renderScale();
+  const scaleReady = !scale || !scaleTarget(item)?.message;
+  const readyToExport = (batch ? count >= (concat ? 2 : 1) : hasSelection) && scaleReady;
   $("export-button").disabled = !state.ready || state.importing || running() ||
-    !readyToExport || (!useSourceNames && !$("filename").value.trim()) || !output;
+    !readyToExport || !namesReady || !output;
 }
 
 function keepRange(event) {
@@ -415,7 +551,7 @@ function addClip(item) {
   if (!state.selected) selectClip(item.id);
   else {
     renderLibrary();
-    if (state.mode === "remux") suggestName();
+    renderRemuxNames();
     renderEstimate();
   }
 }
@@ -507,6 +643,7 @@ function moveClip(change) {
   const [item] = state.clips.splice(index, 1);
   state.clips.splice(target, 0, item);
   renderLibrary();
+  renderRemuxNames();
 }
 
 async function removeClip(id) {
@@ -520,11 +657,12 @@ async function removeClip(id) {
     state.clips.splice(index, 1);
     for (const excluded of Object.values(state.excluded)) excluded.delete(id);
     state.ranges.delete(id);
+    state.remuxNames.delete(id);
     for (const mode of Object.keys(modeNames)) state.audio.delete(id + mode);
     if (state.selected === id) selectClip(state.clips[Math.min(index, state.clips.length - 1)]?.id || null);
     else {
       renderLibrary();
-      if (state.mode === "remux") suggestName();
+      renderRemuxNames();
       renderEstimate();
     }
     if (restoreFocus) {
@@ -541,8 +679,33 @@ async function removeClip(id) {
   }
 }
 
+function hideDone() {
+  clearTimeout(doneTimer);
+  $("done-banner").hidden = true;
+}
+
+function showDone(job) {
+  const banner = $("done-banner");
+  const names = job.files.map((file) => file.name);
+  $("done-title").textContent = (jobNames[job.mode] || "내보내기") + " 완료";
+  $("done-files").textContent = names.length > 2
+    ? names.slice(0, 2).join(", ") + " 외 " + (names.length - 2) + "개" : names.join(", ");
+  $("done-files").title = names.join("\n");
+  $("done-folder").textContent = job.output_dir;
+  $("done-folder").title = job.output_dir;
+  banner.hidden = false;
+  banner.classList.remove("enter");
+  void banner.offsetWidth;
+  banner.classList.add("enter");
+  clearTimeout(doneTimer);
+  doneTimer = setTimeout(hideDone, 12000);
+}
+
 function showJob(job, open = false) {
   const changed = state.job?.id !== job.id || state.job?.status !== job.status;
+  // Only celebrate jobs started (or still running) in this window, not results restored on reload.
+  const finished = job.status === "done" && state.watchJob === job.id;
+  if (job.status !== "running" && state.watchJob === job.id) state.watchJob = null;
   state.job = job;
   clearTimeout(pollTimer);
   if (open && !jobDialog.open) jobDialog.showModal();
@@ -555,7 +718,9 @@ function showJob(job, open = false) {
   $("job-percent").textContent = job.progress + "%";
   $("cancel-job").hidden = !busy;
   $("show-job").hidden = false;
-  $("show-job").textContent = busy ? "내보내는 중 · " + job.progress + "%" : $("job-title").textContent;
+  $("show-job").classList.toggle("done", done);
+  $("show-job").replaceChildren(...(done ? [icon("check")] : []),
+    busy ? "내보내는 중 · " + job.progress + "%" : $("job-title").textContent);
   $("job-message").textContent = busy ? "FFmpeg가 영상을 처리하고 있습니다." :
     done ? "저장 폴더\n" + job.output_dir : job.error;
   $("job-message").classList.toggle("inline-error", job.status === "failed");
@@ -569,6 +734,10 @@ function showJob(job, open = false) {
   renderEstimate();
   if (changed) renderLibrary();
   if (busy) pollTimer = setTimeout(pollJob, 460);
+  if (finished) {
+    if (jobDialog.open) jobDialog.close();
+    showDone(job);
+  }
 }
 
 async function pollJob() {
@@ -603,11 +772,19 @@ async function exportVideo(event) {
     const {start, end} = getRange();
     Object.assign(options, {start, end});
   }
+  if (mode === "remux") options.names = selectedBatch(mode).map(remuxName);
+  if (mode === "scale") {
+    const {width, height} = scaleTarget(clip());
+    Object.assign(options, {width, height, scale_filter: $("scale-filter").value, encoder: $("scale-encoder").value});
+  }
   state.sending = true;
   renderEstimate();
   try {
     $("cancel-job").disabled = false;
-    showJob(await api("/api/export", options), true);
+    const job = await api("/api/export", options);
+    state.watchJob = job.id;
+    hideDone();
+    showJob(job, job.status === "running");
   } catch (error) {
     notify(error.message, true);
   } finally {
@@ -625,6 +802,14 @@ for (const button of modes) {
   });
 }
 $("cut-mode").addEventListener("change", renderSettings);
+for (const id of ["scale-target", "scale-width", "scale-height"]) {
+  $(id).addEventListener(id === "scale-target" ? "change" : "input", () => {
+    suggestName();
+    renderEstimate();
+  });
+}
+$("scale-filter").addEventListener("change", renderEstimate);
+$("scale-encoder").addEventListener("change", renderEstimate);
 $("file-format").addEventListener("change", (event) => state.outputFormat = event.target.value);
 $("audio").addEventListener("change", (event) => state.audio.set(state.selected + state.mode, event.target.value));
 $("filename").addEventListener("input", (event) => {
@@ -809,7 +994,20 @@ window.addEventListener("blur", () => {
 
 $("export-form").addEventListener("submit", exportVideo);
 $("close-job").addEventListener("click", () => jobDialog.close());
-$("show-job").addEventListener("click", () => jobDialog.showModal());
+$("show-job").addEventListener("click", () => {
+  hideDone();
+  jobDialog.showModal();
+});
+$("done-close").addEventListener("click", hideDone);
+$("done-details").addEventListener("click", () => {
+  hideDone();
+  if (!jobDialog.open) jobDialog.showModal();
+});
+$("done-banner").addEventListener("mouseenter", () => clearTimeout(doneTimer));
+$("done-banner").addEventListener("mouseleave", () => {
+  clearTimeout(doneTimer);
+  doneTimer = setTimeout(hideDone, 4000);
+});
 $("cancel-job").addEventListener("click", async () => {
   $("cancel-job").disabled = true;
   try {
@@ -853,6 +1051,7 @@ async function init() {
     else renderLibrary();
     $("engine-status").textContent = state.ready ? "FFmpeg 연결됨" : "FFmpeg 설치 필요";
     $("engine-lamp").classList.add(state.ready ? "ready" : "error");
+    if (workspace.job?.status === "running") state.watchJob = workspace.job.id;
     if (workspace.job) showJob(workspace.job);
   } catch {
     $("engine-lamp").classList.add("error");
