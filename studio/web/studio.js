@@ -24,14 +24,14 @@ const modeNames = {cut: "자르기", concat: "이어 붙이기", shorts: "쇼츠
 const jobNames = {fast: "자르기", precise: "자르기", split: "분할", concat: "이어 붙이기",
   shorts: "쇼츠", remux: "리먹스", scale: "크기 조절"};
 const scaleHints = {
-  h264: "CPU로 H.264(CRF 18)로 인코딩합니다. 어디서나 재생되지만 큰 해상도는 시간이 걸려요.",
+  h264: "CPU로 H.264(CRF 18)로 인코딩합니다. HDR은 10비트로 저장합니다.",
   hevc_nvenc: "NVIDIA 그래픽카드의 NVENC로 HEVC(QP 18) 인코딩합니다. NVIDIA GPU가 필요해요.",
   av1_nvenc: "NVIDIA NVENC로 AV1(QP 15) 인코딩합니다. RTX 40 시리즈 이상 GPU가 필요해요.",
 };
 const cutHints = {
   fast: "재인코딩 없이 저장합니다. 지정한 시작점 앞의 키프레임부터 포함될 수 있어요.",
   precise: "지정한 시간에 맞춰 자르고 H.264로 다시 인코딩합니다.",
-  split: "지정 위치의 앞뒤를 각각 저장합니다. 뒷부분의 시작점은 키프레임에 맞춰질 수 있어요.",
+  split: "뒷부분의 시작점은 키프레임에 맞춰질 수 있어요. MP4에 복사할 수 없는 자막은 제외됩니다.",
 };
 const timeFormat = new Intl.NumberFormat("en", {minimumIntegerDigits: 2, useGrouping: false});
 let frameTimer;
@@ -88,13 +88,13 @@ function scaleTarget(item) {
   if (!item) return null;
   const even = (value) => Math.max(2, Math.round(value / 2) * 2);
   const choice = $("scale-target").value;
-  const aspect = item.width / item.height;
+  const aspect = item.display_aspect;
   let width;
   let height;
   if (choice.startsWith("x")) {
     const factor = Number(choice.slice(1));
-    width = even(item.width * factor);
     height = even(item.height * factor);
+    width = even(item.height * aspect * factor);
   } else if (choice.startsWith("p")) {
     // Resolution names such as 1440p refer to the short side, so portrait videos stay portrait.
     const short = Number(choice.slice(1));
@@ -126,7 +126,7 @@ function renderScale() {
   const summary = $("scale-summary");
   $("scale-custom").hidden = $("scale-target").value !== "custom";
   $("scale-hint").textContent = scaleHints[$("scale-encoder").value] +
-    " 오디오는 원본을 그대로 복사하고, 타임라인 범위만큼만 변환합니다.";
+    " 선택한 범위만 저장합니다. MP4에 복사할 수 없는 오디오 트랙은 AAC로 변환합니다.";
   summary.classList.toggle("error", Boolean(target?.message));
   if (!item) {
     summary.replaceChildren("영상을 선택하면 출력 크기를 보여 드려요.");
@@ -339,7 +339,7 @@ function resizePreview() {
   const item = clip();
   if (!item) return;
   const monitor = $("monitor");
-  const aspect = item.width / item.height;
+  const aspect = item.display_aspect;
   const height = Math.min(monitor.clientHeight, monitor.clientWidth / aspect);
   preview.style.height = height + "px";
   preview.style.width = height * aspect + "px";
@@ -456,7 +456,7 @@ function renderSettings() {
   $("point-actions").hidden = !usesRange();
   $("audio-controls").hidden = !usesRange() || split;
   $("cut-hint").textContent = cutHints[$("cut-mode").value];
-  $("shorts-guides").hidden = state.mode !== "shorts" || !item || item.width / item.height <= 4 / 3;
+  $("shorts-guides").hidden = state.mode !== "shorts" || !item || item.display_aspect <= 4 / 3;
   $("start-label").textContent = split ? "분할 시간" : "시작 시간";
   $("set-start").querySelector("span").textContent = split ? "분할 위치 지정" : "시작 지정";
   $("set-start").disabled = !item;
@@ -512,7 +512,8 @@ function renderEstimate() {
   const count = items.length;
   const estimate = batch && count ? items.reduce((total, current) => total + current.duration, 0)
     : hasSelection ? Math.min(range.end, item.duration) - range.start : null;
-  $("estimate-label").textContent = split ? "앞부분 / 뒷부분" : batch && count ? "예상 길이 · " + count + "개" : "예상 길이";
+  $("estimate-label").textContent = split ? "선택 길이 · 앞부분 / 뒷부분" : batch && count
+    ? "예상 길이 · " + count + "개" : editingMode() === "fast" ? "선택 길이" : "예상 길이";
   $("estimate").textContent = estimate === null ? "—" : split
     ? formatTime(range.start, false) + " / " + formatTime(estimate, false) : formatTime(estimate);
   const output = $("output-directory").value.trim();

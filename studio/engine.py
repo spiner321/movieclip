@@ -6,18 +6,22 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 
 
 PROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 SCALE_FILTERS = ("lanczos", "bicubic", "bilinear")
 SCALE_ENCODERS = {
-    "h264": ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p"],
+    "h264": ["-c:v", "libx264", "-preset", "medium", "-crf", "18"],
     "hevc_nvenc": ["-c:v", "hevc_nvenc", "-preset", "p6", "-rc", "constqp", "-qp", "18"],
     "av1_nvenc": ["-c:v", "av1_nvenc", "-preset", "p6", "-rc", "constqp", "-qp", "15"],
 }
 # Audio codecs that can be stream-copied into MP4 without re-encoding.
 MP4_AUDIO = {"aac", "mp3", "ac3", "eac3", "opus", "flac", "alac"}
+MP4_AUXILIARY = {"mov_text", "dvd_subtitle", "bin_data"}
+MP4_VIDEO_TIMESCALE = "90000"
 
 
 class StudioError(Exception):
@@ -54,15 +58,30 @@ class Clip:
     def is_mkv(self):
         return Path(self.name).suffix.lower() == ".mkv" and "matroska" in self.format_names
 
+    @property
+    def pixel_aspect(self):
+        try:
+            ratio = Fraction((self.video.get("sample_aspect_ratio") or "1:1").replace(":", "/"))
+        except (ValueError, ZeroDivisionError):
+            return 1.0
+        return float(ratio) if ratio > 0 else 1.0
+
+    @property
+    def h264_pixel_format(self):
+        return "yuv420p10le" if self.video.get("color_transfer") in ("smpte2084", "arib-std-b67") else "yuv420p"
+
     def describe(self):
         width, height = self.video["width"], self.video["height"]
+        aspect = width * self.pixel_aspect / height
         rotation = next((item.get("rotation", 0) for item in self.video.get("side_data_list", [])
                          if "rotation" in item), 0)
         if abs(rotation) % 180 == 90:
             width, height = height, width
+            aspect = 1 / aspect
         return {
             "id": self.id, "name": self.name, "duration": self.duration,
-            "width": width, "height": height, "codec": self.video.get("codec_name", ""),
+            "width": width, "height": height, "display_aspect": aspect,
+            "codec": self.video.get("codec_name", ""),
             "is_mkv": self.is_mkv,
             "audio": [
                 {"index": index, "codec": track.get("codec_name", ""),
@@ -104,7 +123,7 @@ def frame(clip, position, width):
         ["ffmpeg", "-v", "error", "-nostdin", "-ss", ff_time(position),
          "-protocol_whitelist", "file,pipe", "-i", str(clip.path),
          "-map", f"0:{clip.video['index']}", "-frames:v", "1",
-         "-vf", f"scale={width}:-2", "-threads", "1", "-c:v", "mjpeg",
+         "-vf", f"scale={width}:'max(2,trunc(ow/dar/2)*2)',setsar=1", "-threads", "1", "-c:v", "mjpeg",
          "-f", "image2pipe", "pipe:1"],
         capture_output=True, check=True, timeout=20, creationflags=PROCESS_FLAGS,
     )
@@ -147,6 +166,20 @@ def input_args(path):
     return ["-protocol_whitelist", "file,pipe", "-i", str(path)]
 
 
+def mp4_tracks(clip):
+    return [track for track in clip.streams if track.get("codec_type") in ("video", "audio")
+            or track.get("codec_name") in MP4_AUXILIARY]
+
+
+def map_tracks(tracks):
+    return [arg for track in tracks for arg in ("-map", f"0:{track['index']}")]
+
+
+def hevc_tags(tracks):
+    return [arg for index, track in enumerate(tracks) if track.get("codec_name") == "hevc"
+            for arg in (f"-tag:{index}", "hvc1")]
+
+
 def signature(clip):
     fields = ("codec_type", "codec_name", "time_base", "width", "height", "pix_fmt",
               "sample_rate", "channels", "channel_layout")
@@ -161,6 +194,41 @@ def audio_map(clip, value):
     if type(value) is not int or not 0 <= value < len(clip.audio):
         raise StudioError("영상에 포함된 오디오 트랙을 선택해 주세요.")
     return ["-map", f"0:a:{value}"]
+
+
+@lru_cache(maxsize=1)
+def setts_rescales():
+    result = subprocess.run(["ffmpeg", "-hide_banner", "-h", "bsf=setts"],
+                            capture_output=True, timeout=10, creationflags=PROCESS_FLAGS)
+    return b"prescale" in result.stdout
+
+
+def remux_args(clip):
+    # OBS rebuilds the audio layout from the channel count, with 4.1 for five channels.
+    args = ["-copyts"]
+    for index, track in enumerate(clip.audio):
+        channels = track.get("channels", 0)
+        if 1 <= channels <= 8:
+            layout = "4.1" if channels == 5 else f"{channels}c"
+            args.extend([f"-ch_layout:a:{index}", layout])
+
+    # Keep OBS track order and metadata for streams the MP4 container can carry.
+    tracks = [track for track in mp4_tracks(clip) if not track.get("disposition", {}).get("attached_pic")]
+    args.extend([*input_args(clip.path), *map_tracks(tracks), "-c", "copy", "-copyinkf",
+                 "-copypriorss", "1",
+                 "-map_metadata", "-1", "-map_chapters", "-1", "-disposition", "0",
+                 "-video_track_timescale", MP4_VIDEO_TIMESCALE, *hevc_tags(tracks)])
+    for index, track in enumerate(tracks):
+        args.extend([f"-map_metadata:s:{index}", f"0:s:{track['index']}"])
+        if track.get("codec_type") == "audio" and track.get("sample_rate"):
+            # Rescale each packet like OBS before the CLI can smooth coarse MKV timestamps.
+            rate = int(track["sample_rate"])
+            filter_options = [f"time_base=1/{rate}"]
+            if not setts_rescales():
+                filter_options.extend(f"{field}=round({field.upper()}*TB*{rate})"
+                                      for field in ("pts", "dts", "duration"))
+            args.extend([f"-bsf:{index}", "setts=" + ":".join(filter_options)])
+    return args
 
 
 def render_plan(options, clips, folder):
@@ -186,24 +254,15 @@ def render_plan(options, clips, folder):
             # Give inputs with the same filename independent staging paths.
             path = folder / clip.id / (file_name + ".mp4")
             path.parent.mkdir()
-            video_tracks = [track for track in clip.streams if track.get("codec_type") == "video"
-                            and not track.get("disposition", {}).get("attached_pic")]
-            args = input_args(clip.path)
-            for track in video_tracks:
-                args.extend(["-map", f"0:{track['index']}"])
-            args.extend(["-map", "0:a?", "-c", "copy"])
-            for index, track in enumerate(video_tracks):
-                if track.get("codec_name") == "hevc":
-                    args.extend([f"-tag:v:{index}", "hvc1"])
-            for index, audio in enumerate(clip.audio):
-                title = audio.get("tags", {}).get("title")
-                if title:
-                    args.extend([f"-metadata:s:a:{index}", f"handler_name={title}"])
-            plan.append((args + [str(path)], path, clip.duration))
+            plan.append((remux_args(clip) + [str(path)], path, clip.duration))
         return plan
 
     name = export_name(options.get("name"))
-    container = ["-movflags", "+faststart"] if extension == "mp4" else []
+    container = []
+    if extension == "mp4":
+        container = ["-movflags", "+faststart"]
+        if mode != "concat":
+            container.extend(["-video_track_timescale", MP4_VIDEO_TIMESCALE])
 
     def output(args, duration, suffix=""):
         path = folder / f"{name}{suffix}.{extension}"
@@ -236,33 +295,56 @@ def render_plan(options, clips, folder):
     if mode == "split":
         if not 0 < start < clip.duration:
             raise StudioError("분할 위치는 영상의 시작과 끝 사이여야 합니다.")
+        copy = ["-map", "0", "-c", "copy"]
+        if extension == "mp4":
+            tracks = mp4_tracks(clip)
+            copy = [*map_tracks(tracks), "-c", "copy", *hevc_tags(tracks)]
         return [
-            output([*input_args(clip.path), "-t", ff_time(start), "-map", "0", "-c", "copy"],
+            output([*input_args(clip.path), "-t", ff_time(start), *copy],
                    start, "_앞부분"),
-            output(["-ss", ff_time(start), *input_args(clip.path), "-map", "0", "-c", "copy"],
+            output(["-ss", ff_time(start), *input_args(clip.path), *copy],
                    clip.duration - start, "_뒷부분"),
         ]
     end = seconds(options.get("end"))
-    if not 0 <= start < end <= clip.duration + 0.0005:
+    if not 0 <= start < min(end, clip.duration) or end > clip.duration + 0.0005:
         raise StudioError("시작과 종료 시간을 영상 길이 안에서 선택해 주세요.")
     duration = min(end, clip.duration) - start
-    base = ["-ss", ff_time(start), *input_args(clip.path), "-t", ff_time(duration),
-            "-map", f"0:{clip.video['index']}", *audio_map(clip, options.get("audio"))]
+    base = ["-ss", ff_time(start), *input_args(clip.path)]
+    if mode == "scale" and start > 0:
+        # Discard copied audio before the input seek point on the output timeline.
+        base.extend(["-ss", "0"])
+    base.extend(["-t", ff_time(duration), "-map", f"0:{clip.video['index']}",
+                 *audio_map(clip, options.get("audio"))])
     if mode == "fast":
         # Keep the leading keyframe visible instead of hiding the pre-roll in an MP4 edit list.
-        return [output(base + ["-c", "copy", "-avoid_negative_ts", "make_non_negative"], duration)]
+        tags = hevc_tags([clip.video]) if extension == "mp4" else []
+        return [output(base + ["-c", "copy", "-avoid_negative_ts", "make_non_negative", *tags], duration)]
     if mode == "scale":
         return [output(base + scale_args(options, clip, extension), duration)]
 
     filters = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
     audio = ["-c:a", "aac", "-b:a", "192k"]
     if mode == "shorts":
-        filters = ("crop='trunc(min(iw,ih*4/3)/2)*2':'trunc(ih/2)*2',"
+        square_pixels = "scale='max(2,trunc(iw*sar/2)*2)':ih,setsar=1," if clip.pixel_aspect != 1 else ""
+        filters = (square_pixels + "crop='trunc(min(iw,ih*4/3)/2)*2':'trunc(ih/2)*2',"
                    "scale=1080:810:force_original_aspect_ratio=decrease:force_divisible_by=2,"
                    "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1")
         audio = ["-c:a", "aac", "-b:a", "128k", "-ac", "2"]
     return [output(base + ["-vf", filters, "-c:v", "libx264", "-preset", "fast",
-                           "-crf", "23", "-pix_fmt", "yuv420p", *audio], duration)]
+                           "-crf", "23", "-pix_fmt", clip.h264_pixel_format, *audio], duration)]
+
+
+def mp4_can_copy_audio(path, track):
+    if track.get("codec_name") in MP4_AUDIO:
+        return True
+    # Test the installed muxer with the selected stream's parameters and no media output.
+    args = ["ffmpeg", "-v", "error", "-nostdin", *input_args(path), *map_tracks([track]),
+            "-c", "copy", "-t", "0", "-movflags", "+empty_moov", "-f", "mp4", "pipe:1"]
+    try:
+        result = subprocess.run(args, capture_output=True, timeout=10, creationflags=PROCESS_FLAGS)
+    except subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0 and bool(result.stdout)
 
 
 def scale_args(options, clip, extension):
@@ -276,15 +358,28 @@ def scale_args(options, clip, extension):
     if encoder not in SCALE_ENCODERS:
         raise StudioError("영상 인코더를 선택해 주세요.")
     video = list(SCALE_ENCODERS[encoder])
+    if encoder == "h264":
+        video.extend(["-pix_fmt", clip.h264_pixel_format])
     if encoder == "hevc_nvenc" and extension == "mp4":
         video.extend(["-tag:v", "hvc1"])
     choice = options.get("audio")
     tracks = [] if choice == "none" else clip.audio if choice == "all" else [clip.audio[choice]]
     # Keep the original audio unless the MP4 muxer cannot carry it.
     audio = ["-c:a", "copy"]
-    if extension == "mp4" and any(track.get("codec_name") not in MP4_AUDIO for track in tracks):
-        audio = ["-c:a", "aac", "-b:a", "192k"]
+    if extension == "mp4":
+        for index, track in enumerate(tracks):
+            if not mp4_can_copy_audio(clip.path, track):
+                audio.extend([f"-c:a:{index}", "aac", f"-b:a:{index}", "192k"])
     return ["-vf", f"scale={width}:{height}:flags={algorithm},setsar=1", *video, *audio]
+
+
+def validate_output(path):
+    result = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+                             "-select_streams", "V", "-read_intervals", "%+#1", "-show_entries",
+                             "packet=stream_index", "-of", "csv=p=0", str(path)],
+                            capture_output=True, timeout=15, creationflags=PROCESS_FLAGS)
+    if result.returncode or not result.stdout.strip():
+        raise StudioError("내보낸 파일에 재생할 영상 프레임이 없습니다. 선택한 범위를 확인해 주세요.")
 
 
 def render(args, duration, update, manage_process):

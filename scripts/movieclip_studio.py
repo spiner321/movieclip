@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-from studio.engine import StudioError, frame, local_path, probe, publish, render, render_plan, seconds
+from studio.engine import StudioError, frame, local_path, probe, publish, render, render_plan, seconds, validate_output
 
 
 ROOT = Path(__file__).resolve().parent
@@ -207,11 +207,12 @@ class Workspace:
                     with self.lock:
                         self.job["progress"] = min(99, round(100 * (completed + duration * fraction) / total))
 
-                for args, _, duration in plan:
+                for args, path, duration in plan:
                     with self.lock:
                         if self.cancelled:
                             raise StudioError("내보내기를 취소했습니다.")
                     render(args, duration, update, self.manage_process)
+                    validate_output(path)
                     completed += duration
                 with self.lock:
                     if self.cancelled:
