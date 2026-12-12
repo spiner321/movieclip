@@ -4,7 +4,7 @@ FFmpeg로 이어 붙이기, 자르기, 쇼츠 제작을 하는 로컬 영상 편
 
 ## Windows 실행
 
-**MovieClip-Windows** 폴더에서 **MovieClip.exe**를 더블클릭합니다. Windows 10/11 x64용입니다. Windows의 Microsoft Edge WebView2 런타임에서 편집기 창을 열며, Python과 FFmpeg는 같은 폴더의 `runtime`에 포함되어 있습니다. 저장 폴더의 기본값은 실행 파일 옆 `exports`입니다. 작업 표시줄 알림 영역의 MovieClip 아이콘으로 앱을 종료할 수 있습니다.
+**MovieClip-Windows** 폴더에서 **MovieClip.exe**를 더블클릭합니다. Windows 10/11 x64용입니다. Windows의 Microsoft Edge WebView2 런타임에서 편집기 창을 열며, Python과 FFmpeg는 같은 폴더의 `runtime`에 포함되어 있습니다. 저장 폴더의 기본값은 실행 파일 옆 `exports`입니다. 편집기 창의 **X 버튼**을 누르거나 작업 표시줄 알림 영역의 MovieClip 메뉴에서 **종료**를 선택하면 앱이 완전히 종료됩니다.
 
 ## WSL 또는 Linux에서 실행
 

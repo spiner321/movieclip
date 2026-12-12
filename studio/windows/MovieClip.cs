@@ -59,28 +59,23 @@ internal static class MovieClip
                     using (var menu = new ContextMenuStrip())
                     using (var tray = new NotifyIcon())
                     using (var icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath))
+                    using (var editor = CreateEditor(address))
                     {
-                        Form editor = null;
                         Action open = () =>
                         {
-                            if (editor == null || editor.IsDisposed)
-                                editor = CreateEditor(address);
-                            editor.Show();
                             if (editor.WindowState == FormWindowState.Minimized)
                                 editor.WindowState = FormWindowState.Normal;
                             editor.Activate();
                         };
                         menu.Items.Add("편집기 열기", null, (sender, e) => RunAction(open));
                         menu.Items.Add("결과 폴더 열기", null, (sender, e) => RunAction(() => OpenOutput(address)));
-                        menu.Items.Add("종료", null, (sender, e) => Application.ExitThread());
+                        menu.Items.Add("종료", null, (sender, e) => editor.Close());
                         tray.Text = "MovieClip Studio";
                         tray.Icon = icon ?? SystemIcons.Application;
                         tray.ContextMenuStrip = menu;
                         tray.DoubleClick += (sender, e) => RunAction(open);
                         tray.Visible = true;
-                        open();
-                        Application.Run();
-                        if (editor != null) editor.Dispose();
+                        Application.Run(editor);
                         tray.Visible = false;
                     }
                 }
